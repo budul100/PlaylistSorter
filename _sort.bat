@@ -1,18 +1,23 @@
 @echo off
+
 REM --- Interactive Playlist Sorting Batch Script ---
 REM Usage: double-click and enter the path, or drag & drop a playlist file onto this file.
 
 REM --- Configuration ---
+
 REM The Python script is expected next to this batch file.
 SET "SORT_SCRIPT_PATH=%~dp0playlist-sorter.py"
 SET "OUTPUT_SUFFIX=_sorted"
+
 REM What to do with tracks that cannot be optimized (missing tags, unreadable files):
 REM   separate = write them to a second playlist (<name>_unsorted.m3u)
 REM   append   = append them to the end of the sorted playlist
 REM   omit     = leave them out
 SET "UNSORTED_MODE=separate"
+
 REM Tempo waves over the playlist: 0 = off, 1 = one fast peak, 2 = slow-fast-slow-fast-slow, ...
-SET "WAVES=0"
+SET "WAVES=2"
+
 REM Optional extra arguments, e.g.:
 REM   --first "opener.mp3" --last "closer.mp3"   pin the opener and the closer
 REM   --tempo-weight 2                           tempo matters twice as much as the key
@@ -21,6 +26,7 @@ REM   --wave-weight 6                            follow the waves more strictly
 REM   --iterations 600000                        more stable results
 REM   --trend up                                 prefer rising tempo (not together with waves)
 SET "EXTRA_ARGS="
+
 REM ---------------------
 
 echo.
