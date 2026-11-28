@@ -3,8 +3,10 @@
 Harmonic Playlist Optimizer
 
 Reorders an M3U playlist by Camelot Wheel compatibility and tempo, using Simulated Annealing.
-Tracks that cannot be optimized (missing tags, unreadable files) are written to a second
-playlist, appended to the sorted one, or omitted (see --unsorted).
+BPM and Camelot key are read from the audio file tags (see read_track_metadata). If a file has
+no usable tags, an existing metadata comment line of the playlist ('# 3 | 8A | 128 BPM') is
+used as fallback. Tracks that cannot be optimized (missing tags, unreadable files) are written
+to a second playlist, appended to the sorted one, or omitted (see --unsorted).
 
 Usage:
     python playlist-sorter.py <input.m3u> [output.m3u] [options]
@@ -17,6 +19,7 @@ import random
 import re
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 try:
     import mutagen
@@ -26,36 +29,54 @@ except ImportError:
     sys.exit(1)
 
 # --- Configuration ---------------------------------------------------------
+# The optimizer MINIMIZES the total cost of the playlist. One transition costs
+#   KEY_WEIGHT * key cost + TEMPO_WEIGHT * tempo cost (+ trend penalty).
 
-# Tempo scoring. Gaps are RELATIVE (percent) and symmetric. Half/double time counts as a match
-# (70 vs 140 BPM is a gap of 0 %). The "OK" limit matches the sync window of midiAutoDJ.
-BPM_GOOD_PERCENT = 4.0          # Gap up to this value: best tempo bonus
-BPM_OK_PERCENT = 8.0            # Gap up to this value: smaller tempo bonus
-BPM_MAX_PERCENT = 30.0          # Gap above this value: transition is practically forbidden (hard limit)
+# Tempo. Gaps are RELATIVE (percent) and symmetric. Half/double time counts as a match
+# (70 vs 140 BPM is a gap of 0 %), with a small penalty because it is the less safe match.
+# The "OK" limit matches the sync window of midiAutoDJ. The cost grows in three linear
+# sections (good, ok, beyond), so larger gaps are always worse, not just "bad".
+BPM_GOOD_PERCENT = 4.0          # Up to this gap: cheap
+BPM_OK_PERCENT = 8.0            # Up to this gap: still inside the sync window
+BPM_MAX_PERCENT = 30.0          # Above this gap: transition is practically forbidden (hard limit)
+TEMPO_COST_GOOD = 0.25          # Cost per percent of gap (up to BPM_GOOD_PERCENT)
+TEMPO_COST_OK = 0.5             # Cost per percent of gap (BPM_GOOD_PERCENT to BPM_OK_PERCENT)
+TEMPO_COST_BEYOND = 1.0         # Cost per percent of gap (above BPM_OK_PERCENT)
+TEMPO_COST_LIMIT = 100.0        # Added above BPM_MAX_PERCENT
+HALF_DOUBLE_PENALTY = 0.0       # Added when a half/double time relation is used (midiAutoDJ handles it well, so 0)
+VARIATION_BONUS = 0.1           # Prefer a small tempo change over exactly identical BPM (inside OK window)
 
-# Score values
-SCORE_KEY_MATCH = 1000          # Harmonically compatible keys
-SCORE_KEY_CLASH = -500          # Incompatible keys
-SCORE_BPM_GOOD = 100
-SCORE_BPM_OK = 50
-SCORE_BPM_BAD = -10
-SCORE_BPM_VARIATION = 10        # Prefer small tempo changes over exactly identical BPM
-SCORE_BPM_LIMIT = -2000         # Transition above BPM_MAX_PERCENT
+# Key (Camelot Wheel), cost of the step from track A to track B:
+#   same key 0 | +/-1 hour or relative major/minor (A <-> B) 1 | +2 hours (energy boost) 2
+#   +7 hours (semitone up) 3 | everything else is a clash with cost 4 to 9
+KEY_CLASH_COST = 4.0            # From this key cost on, a transition is reported as WEAK
+
+KEY_WEIGHT = 1.0
+TEMPO_WEIGHT = 1.0
+ALLOW_HALF_DOUBLE = True
 
 # Optional tempo trend: "none", "up" (slow to fast) or "down" (fast to slow).
-# Adds TREND_BONUS to transitions in the wanted direction (only within the OK tempo window).
+# Adds TREND_PENALTY to transitions in the wrong direction (only within the OK tempo window).
 TEMPO_TREND = "none"
-TREND_BONUS = 15
+TREND_PENALTY = 0.3
+
+# Optional tempo waves over the whole playlist (--waves N): N fast peaks, e.g. N=2 gives
+# slow - fast - slow - fast - slow. The optimizer may start with a slow or a fast section
+# (--wave-start auto). Each track is compared by its tempo RANK (slowest = 0, fastest = 1)
+# with a triangle-shaped target curve, so the wave works for any BPM range.
+WAVE_WEIGHT = 3.0               # Cost of a track that is off the curve by its full rank range
+WAVE_FOLD_LOW = None            # Start of the tempo octave for the wave (None = automatic, see --fold-low)
 
 # --- Simulated Annealing Settings ---
-SA_ITERATIONS_PER_TRACK = 4000  # Optimization steps per track and restart
-SA_MIN_ITERATIONS = 200000      # Lower bound of steps per restart (small playlists)
-SA_RESTARTS = 4                 # Independent runs, the best result is kept
-SA_START_TEMP = 3000.0          # Start temperature (about the size of one key clash)
-SA_END_TEMP = 1.0               # End temperature (practically greedy)
+SA_ITERATIONS_PER_TRACK = 3000  # Optimization steps per track and restart
+SA_MIN_ITERATIONS = 150000      # Lower bound of steps per restart (small playlists)
+SA_RESTARTS = 8                 # Independent runs (in parallel), the best result is kept
+SA_START_TEMP = 6.0             # Start temperature (about the size of one key clash)
+SA_END_TEMP = 0.02              # End temperature (practically greedy)
 # ---------------------------------------------------------------------------
 
 UNSORTED_MODES = ("separate", "append", "omit")
+META_COMMENT_RE = re.compile(r"^#\s*\d+\s*\|\s*(\d{1,2}[AaBb])\s*\|\s*(\d+(?:[.,]\d+)?)\s*BPM")
 
 
 # --- Tag handling ----------------------------------------------------------
@@ -176,98 +197,174 @@ def read_track_metadata(abs_path):
 
 # --- Scoring ---------------------------------------------------------------
 
-def is_harmonically_compatible(key1, key2):
-    """
-    Camelot Wheel compatibility.
-    Rules: same key, +/- 1 hour on the wheel, or relative major/minor (A <-> B, same number).
-    """
-    num1, letter1 = key1
-    num2, letter2 = key2
-    if num1 == num2:
-        return True  # Same key or relative major/minor
-    if letter1 == letter2:
-        if num2 == (num1 % 12) + 1:
-            return True
-        if num2 == ((num1 - 2 + 12) % 12) + 1:
-            return True
-    return False
+def key_cost(key_a, key_b):
+    """Cost of the key step from key_a to key_b on the Camelot Wheel (0 = perfect)."""
+    num_a, letter_a = key_a
+    num_b, letter_b = key_b
+    diff = (num_b - num_a) % 12
+    distance = min(diff, 12 - diff)
+    if letter_a == letter_b:
+        if diff == 7:  # +7 hours on the wheel is one semitone up
+            return 3.0
+        return (0.0, 1.0, 2.0, 4.0, 5.0, 6.0, 7.0)[distance]
+    if distance == 0:  # Relative major/minor
+        return 1.0
+    if distance == 1:  # Diagonal change
+        return 3.0
+    return (0.0, 1.0, 2.0, 4.0, 5.0, 6.0, 7.0)[distance] + 2.0
+
+
+def tempo_gap_cost(gap):
+    """Piecewise linear cost of a tempo gap in percent."""
+    cost = TEMPO_COST_GOOD * min(gap, BPM_GOOD_PERCENT)
+    if gap > BPM_GOOD_PERCENT:
+        cost += TEMPO_COST_OK * (min(gap, BPM_OK_PERCENT) - BPM_GOOD_PERCENT)
+    if gap > BPM_OK_PERCENT:
+        cost += TEMPO_COST_BEYOND * (gap - BPM_OK_PERCENT)
+    if gap > BPM_MAX_PERCENT:
+        cost += TEMPO_COST_LIMIT
+    return cost
 
 
 def tempo_relation(bpm_a, bpm_b):
-    """Returns (gap in percent, signed change in percent) using the best of 1x, 2x and 0.5x for b."""
-    best_gap = None
-    best_signed = 0.0
-    for factor in (1.0, 2.0, 0.5):
+    """Returns (cost, gap in percent, signed change in percent) using the cheapest of 1x, 2x and 0.5x for b."""
+    factors = (1.0, 2.0, 0.5) if ALLOW_HALF_DOUBLE else (1.0,)
+    best = None
+    for factor in factors:
         scaled = bpm_b * factor
         gap = abs(scaled - bpm_a) / min(bpm_a, scaled) * 100.0
-        if best_gap is None or gap < best_gap:
-            best_gap = gap
-            best_signed = (scaled - bpm_a) / bpm_a * 100.0
-    return best_gap, best_signed
+        cost = tempo_gap_cost(gap) + (0.0 if factor == 1.0 else HALF_DOUBLE_PENALTY)
+        if best is None or cost < best[0]:
+            best = (cost, gap, (scaled - bpm_a) / bpm_a * 100.0)
+    return best
 
 
-def transition_score(track_a, track_b):
-    """Score of playing track_b after track_a (higher is better)."""
-    gap, signed = tempo_relation(track_a["bpm"], track_b["bpm"])
-    if gap > BPM_MAX_PERCENT:
-        return SCORE_BPM_LIMIT
-
-    if is_harmonically_compatible(track_a["key"], track_b["key"]):
-        score = SCORE_KEY_MATCH
-    else:
-        score = SCORE_KEY_CLASH
-
-    if gap <= BPM_GOOD_PERCENT:
-        bpm_score = SCORE_BPM_GOOD
-    elif gap <= BPM_OK_PERCENT:
-        bpm_score = SCORE_BPM_OK
-    else:
-        bpm_score = SCORE_BPM_BAD
-    if bpm_score > 0 and gap > 0.0:
-        bpm_score += SCORE_BPM_VARIATION
-    score += bpm_score
-
+def transition_cost(track_a, track_b):
+    """Cost of playing track_b after track_a (lower is better)."""
+    tempo, gap, signed = tempo_relation(track_a["bpm"], track_b["bpm"])
+    cost = KEY_WEIGHT * key_cost(track_a["key"], track_b["key"]) + TEMPO_WEIGHT * tempo
     if gap <= BPM_OK_PERCENT:
-        if TEMPO_TREND == "up" and signed > 0.0:
-            score += TREND_BONUS
-        elif TEMPO_TREND == "down" and signed < 0.0:
-            score += TREND_BONUS
-    return score
+        if gap > 0.0:
+            cost -= VARIATION_BONUS
+        if (TEMPO_TREND == "up" and signed < 0.0) or (TEMPO_TREND == "down" and signed > 0.0):
+            cost += TREND_PENALTY
+    return cost
 
 
-def build_score_matrix(tracks):
-    """matrix[i][j] is the score of playing track j directly after track i."""
+def build_cost_matrix(tracks):
+    """matrix[i][j] is the cost of playing track j directly after track i."""
     count = len(tracks)
     matrix = [[0.0] * count for _ in range(count)]
     for i in range(count):
         for j in range(count):
             if i != j:
-                matrix[i][j] = float(transition_score(tracks[i], tracks[j]))
+                matrix[i][j] = transition_cost(tracks[i], tracks[j])
     return matrix
 
 
-def is_symmetric(matrix):
-    count = len(matrix)
-    for i in range(count):
-        for j in range(i + 1, count):
-            if matrix[i][j] != matrix[j][i]:
-                return False
-    return True
-
-
-def path_score(matrix, order):
+def path_cost(matrix, order):
     total = 0.0
     for k in range(len(order) - 1):
         total += matrix[order[k]][order[k + 1]]
     return total
 
 
+def wave_target(position, count, waves, fast_first):
+    """Target tempo rank (0 = slowest, 1 = fastest) of a position: triangle wave with 'waves' peaks."""
+    x = position / float(max(1, count - 1))
+    phase = (x * waves) % 1.0
+    if x >= 1.0:
+        phase = 1.0
+    value = 1.0 - abs(2.0 * phase - 1.0)  # 0 at phase 0 and 1, 1 at phase 0.5
+    return 1.0 - value if fast_first else value
+
+
+def perceived_tempo_keys(tracks, fold_low=None):
+    """
+    Sort keys of the perceived tempo. With half/double time matching, 78 and 156 BPM feel alike, so
+    all tempi are folded into ONE octave (x2 / x0.5) before they are ranked for the wave.
+    The octave starts at fold_low (--fold-low) or, by default, at the largest empty gap of the
+    tempi on the octave circle, so that no cluster of similar tempi is cut in two.
+    """
+    if not ALLOW_HALF_DOUBLE:
+        return [track["bpm"] for track in tracks]
+    fractions = [math.log2(track["bpm"]) % 1.0 for track in tracks]
+    if fold_low:
+        origin = math.log2(fold_low) % 1.0
+    else:
+        ordered = sorted(fractions)
+        origin = ordered[0]
+        widest = (ordered[0] + 1.0) - ordered[-1]  # Gap across the wrap-around
+        for a, b in zip(ordered, ordered[1:]):
+            if b - a > widest:
+                widest = b - a
+                origin = b
+    return [(fraction - origin) % 1.0 for fraction in fractions]
+
+
+def tempo_ranks(tracks):
+    """Tempo rank of every track in 0..1 (ties share their average rank), based on the perceived tempo."""
+    count = len(tracks)
+    keys = perceived_tempo_keys(tracks, WAVE_FOLD_LOW)
+    by_tempo = sorted(range(count), key=lambda k: keys[k])
+    ranks = [0.0] * count
+    k = 0
+    while k < count:
+        m = k
+        while m + 1 < count and abs(keys[by_tempo[m + 1]] - keys[by_tempo[k]]) < 1e-9:
+            m += 1
+        for q in range(k, m + 1):
+            ranks[by_tempo[q]] = (k + m) / 2.0 / max(1, count - 1)
+        k = m + 1
+    return ranks
+
+
+def build_wave_matrix(tracks, waves, fast_first):
+    """unary[t][p] is the cost of placing track t at position p (distance to the wave curve)."""
+    count = len(tracks)
+    ranks = tempo_ranks(tracks)
+    targets = [wave_target(p, count, waves, fast_first) for p in range(count)]
+    return [[WAVE_WEIGHT * abs(ranks[t] - targets[p]) for p in range(count)] for t in range(count)]
+
+
+def total_cost(matrix, unary, order):
+    total = path_cost(matrix, order)
+    if unary:
+        for position, track in enumerate(order):
+            total += unary[track][position]
+    return total
+
+
+def swap_unary_delta(unary, order, i, j):
+    return unary[order[j]][i] + unary[order[i]][j] - unary[order[i]][i] - unary[order[j]][j]
+
+
+def insert_unary_delta(unary, order, i, j):
+    moved = order[i]
+    delta = unary[moved][j] - unary[moved][i]
+    if i < j:
+        for k in range(i + 1, j + 1):
+            delta += unary[order[k]][k - 1] - unary[order[k]][k]
+    else:
+        for k in range(j, i):
+            delta += unary[order[k]][k + 1] - unary[order[k]][k]
+    return delta
+
+
+def reverse_unary_delta(unary, order, i, j):
+    delta = 0.0
+    for k in range(i, j + 1):
+        delta += unary[order[k]][i + j - k] - unary[order[k]][k]
+    return delta
+
+
 # --- Simulated Annealing ---------------------------------------------------
-# All move functions return the change of the TOTAL SCORE (higher is better) and evaluate only
-# the transitions that actually change, so one step costs O(1) instead of O(n).
+# All move functions return the change of the TOTAL COST (lower is better) and evaluate only
+# the transitions that actually change. The matrix is asymmetric (key steps have a direction),
+# so a reversed segment is evaluated edge by edge.
 
 def swap_delta(matrix, order, i, j):
-    """Swaps the tracks at positions i and j IN PLACE and returns the score change."""
+    """Swaps the tracks at positions i and j IN PLACE and returns the cost change."""
     last = len(order) - 1
     positions = {i - 1, i, j - 1, j}
     before = 0.0
@@ -283,7 +380,7 @@ def swap_delta(matrix, order, i, j):
 
 
 def insert_delta(matrix, order, i, j):
-    """Score change if the track at position i moved to final position j (nothing is modified)."""
+    """Cost change if the track at position i moved to final position j (nothing is modified)."""
     count = len(order)
     moved = order[i]
     left = order[i - 1] if i > 0 else -1
@@ -316,51 +413,60 @@ def insert_delta(matrix, order, i, j):
 
 
 def reverse_delta(matrix, order, i, j):
-    """Score change if the segment i..j (i < j) was reversed. Only valid for symmetric matrices."""
+    """Cost change if the segment i..j (i < j) was reversed (nothing is modified)."""
     count = len(order)
-    delta = 0.0
+    old = 0.0
+    new = 0.0
     if i > 0:
-        delta += matrix[order[i - 1]][order[j]] - matrix[order[i - 1]][order[i]]
+        old += matrix[order[i - 1]][order[i]]
+        new += matrix[order[i - 1]][order[j]]
     if j < count - 1:
-        delta += matrix[order[i]][order[j + 1]] - matrix[order[j]][order[j + 1]]
-    return delta
+        old += matrix[order[j]][order[j + 1]]
+        new += matrix[order[i]][order[j + 1]]
+    for k in range(i, j):
+        old += matrix[order[k]][order[k + 1]]
+        new += matrix[order[k + 1]][order[k]]
+    return new - old
 
 
-def anneal(matrix, order, lo, hi, iterations, rng, symmetric, label):
+def anneal(job):
     """
-    Optimizes 'order' (list of track indices) in place and returns the best score found.
+    Runs one annealing pass. job = (matrix, unary, order, lo, hi, iterations, seed, run, label).
+    unary is None or the position cost of the tempo wave (see build_wave_matrix).
     Only positions lo..hi may move (positions outside are pinned).
+    Returns (best order, its cost, run, label).
     """
-    current = path_score(matrix, order)
+    matrix, unary, order, lo, hi, iterations, seed, run, label = job
+    order = order[:]
+    rng = random.Random(seed)
+    current = total_cost(matrix, unary, order)
     best = current
     best_order = order[:]
     temp = SA_START_TEMP
     cooling = (SA_END_TEMP / SA_START_TEMP) ** (1.0 / iterations)
-    progress_step = max(1, iterations // 10)
 
-    for step in range(iterations):
-        if step % progress_step == 0:
-            sys.stdout.write("\r%s step %d/%d | best score %d   " % (label, step, iterations, int(best)))
-            sys.stdout.flush()
+    for _ in range(iterations):
         temp *= cooling
-
         roll = rng.random()
         i = rng.randint(lo, hi)
         j = rng.randint(lo, hi)
         if i == j:
             continue
 
-        if roll < 0.4:
+        if roll < 0.35:
             # Swap two tracks (applied in place, reverted if rejected)
-            delta = swap_delta(matrix, order, i, j)
-            if delta >= 0.0 or rng.random() < math.exp(delta / temp):
+            delta = swap_unary_delta(unary, order, i, j) if unary else 0.0
+            delta += swap_delta(matrix, order, i, j)
+            if delta <= 0.0 or rng.random() < math.exp(-delta / temp):
                 current += delta
             else:
                 order[i], order[j] = order[j], order[i]
-        elif roll < 0.8 or not symmetric:
+        elif roll < 0.7:
             # Move one track to another position
             delta = insert_delta(matrix, order, i, j)
-            if delta >= 0.0 or rng.random() < math.exp(delta / temp):
+            if unary:
+                delta += insert_unary_delta(unary, order, i, j)
+            if delta <= 0.0 or rng.random() < math.exp(-delta / temp):
                 order.insert(j, order.pop(i))
                 current += delta
         else:
@@ -368,55 +474,77 @@ def anneal(matrix, order, lo, hi, iterations, rng, symmetric, label):
             if i > j:
                 i, j = j, i
             delta = reverse_delta(matrix, order, i, j)
-            if delta >= 0.0 or rng.random() < math.exp(delta / temp):
+            if unary:
+                delta += reverse_unary_delta(unary, order, i, j)
+            if delta <= 0.0 or rng.random() < math.exp(-delta / temp):
                 order[i:j + 1] = order[i:j + 1][::-1]
                 current += delta
 
-        if current > best:
+        if current < best - 1e-9:
             best = current
             best_order = order[:]
 
-    order[:] = best_order
-    sys.stdout.write("\r%s done | best score %d                    \n" % (label, int(best)))
-    sys.stdout.flush()
-    return path_score(matrix, order)
+    return best_order, total_cost(matrix, unary, best_order), run, label
 
 
-def optimize(tracks, first_index, last_index, restarts, iterations_override, seed):
-    """Returns the optimized list of tracks."""
+def print_run(result, restarts):
+    _, cost, run, label = result
+    print("  Run %d/%d done | cost %.1f%s" % (run, restarts, cost, "" if label is None else " | start %s" % label))
+
+
+def optimize(tracks, first_index, last_index, restarts, iterations_override, seed, waves=0, wave_start="auto"):
+    """Returns the optimized list of tracks. The restarts run in parallel."""
     count = len(tracks)
     if count < 2:
         return list(tracks)
-
-    matrix = build_score_matrix(tracks)
-    symmetric = is_symmetric(matrix)
-    rng = random.Random(seed)
 
     lo = 1 if first_index is not None else 0
     hi = count - 2 if last_index is not None else count - 1
     if hi - lo < 1:
         print("Nothing to optimize (fewer than two movable tracks).")
-        order = list(range(count))
-        return [tracks[k] for k in order]
+        return list(tracks)
 
-    if iterations_override:
-        iterations = iterations_override
-    else:
-        iterations = max(SA_MIN_ITERATIONS, count * SA_ITERATIONS_PER_TRACK)
-
+    matrix = build_cost_matrix(tracks)
+    iterations = iterations_override or max(SA_MIN_ITERATIONS, count * SA_ITERATIONS_PER_TRACK)
+    rng = random.Random(seed)
     middle = [k for k in range(count) if k != first_index and k != last_index]
-    best_order = None
-    best_score = None
-    print("Optimizing %d tracks (%d restarts x %d steps, seed %d)..." % (count, restarts, iterations, seed))
+
+    # Wave phases: the restarts alternate between slow-first and fast-first in "auto" mode
+    unaries = {}
+    phases = {"auto": ("slow", "fast"), "slow": ("slow",), "fast": ("fast",)}[wave_start] if waves > 0 else (None,)
+    for phase in phases:
+        if phase is not None:
+            unaries[phase] = build_wave_matrix(tracks, waves, phase == "fast")
+
+    jobs = []
     for run in range(restarts):
         rng.shuffle(middle)
         order = ([first_index] if first_index is not None else []) + middle + \
                 ([last_index] if last_index is not None else [])
-        score = anneal(matrix, order, lo, hi, iterations, rng, symmetric, "Run %d/%d" % (run + 1, restarts))
-        if best_score is None or score > best_score:
-            best_score = score
-            best_order = order[:]
-    print("Best total score: %d" % int(best_score))
+        phase = phases[run % len(phases)]
+        jobs.append((matrix, unaries.get(phase), order, lo, hi, iterations, rng.randrange(2 ** 31), run + 1, phase))
+
+    workers = max(1, min(restarts, os.cpu_count() or 1))
+    print("Optimizing %d tracks (%d restarts x %d steps, %d parallel, seed %d)..." %
+          (count, restarts, iterations, workers, seed))
+    if waves > 0:
+        print("Tempo wave: %d peak(s), start: %s" % (waves, wave_start))
+
+    results = []
+    if workers == 1:
+        for job in jobs:
+            results.append(anneal(job))
+            print_run(results[-1], restarts)
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(anneal, job) for job in jobs]
+            for future in as_completed(futures):
+                result = future.result()
+                results.append(result)
+                print_run(result, restarts)
+
+    best_order, best_cost, _, best_label = min(results, key=lambda r: r[1])
+    print("Best total cost: %.1f%s" % (best_cost, "" if best_label is None else " (starts %s)" % best_label))
     return [tracks[k] for k in best_order]
 
 
@@ -426,7 +554,8 @@ def read_playlist(path):
     """
     Reads an M3U/M3U8 file. The encoding is detected (UTF-8 first, then Windows-1252/Latin-1)
     and returned, so the output can use the same one.
-    Returns (paths, extinf_by_path, encoding, has_bom).
+    Returns (paths, extinf_by_path, meta_by_path, encoding, has_bom). meta_by_path holds the
+    BPM and key of existing '# n | 8A | 128 BPM' comment lines (used if the tags are unusable).
     """
     with open(path, "rb") as handle:
         raw = handle.read()
@@ -443,8 +572,11 @@ def read_playlist(path):
             encoding = "latin-1"
 
     paths = []
+    seen = set()
     extinf = {}
+    meta = {}
     pending = None
+    pending_meta = None
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -453,13 +585,23 @@ def read_playlist(path):
             pending = line
             continue
         if line.startswith("#"):
+            match = META_COMMENT_RE.match(line)
+            if match:
+                bpm = parse_bpm(match.group(2))
+                key = parse_camelot(match.group(1))
+                if bpm is not None and key is not None:
+                    pending_meta = (bpm, key)
             continue
-        if line not in extinf and line not in paths:
+        if line not in seen:
+            seen.add(line)
             paths.append(line)
             if pending:
                 extinf[line] = pending
+            if pending_meta:
+                meta[line] = pending_meta
         pending = None
-    return paths, extinf, encoding, has_bom
+        pending_meta = None
+    return paths, extinf, meta, encoding, has_bom
 
 
 def rebase_path(entry, in_dir, out_dir):
@@ -528,8 +670,8 @@ def format_key(key):
 def weak_reasons(track_a, track_b):
     """Returns the reasons why the transition a -> b is weak (empty list if it is fine)."""
     reasons = []
-    gap, _ = tempo_relation(track_a["bpm"], track_b["bpm"])
-    if not is_harmonically_compatible(track_a["key"], track_b["key"]):
+    _, gap, _ = tempo_relation(track_a["bpm"], track_b["bpm"])
+    if key_cost(track_a["key"], track_b["key"]) >= KEY_CLASH_COST:
         reasons.append("key %s -> %s" % (format_key(track_a["key"]), format_key(track_b["key"])))
     if gap > BPM_MAX_PERCENT:
         reasons.append("tempo gap %.1f%% (%g -> %g BPM, above the %.0f%% limit)" %
@@ -537,6 +679,10 @@ def weak_reasons(track_a, track_b):
     elif gap > BPM_OK_PERCENT:
         reasons.append("tempo gap %.1f%% (%g -> %g BPM)" % (gap, track_a["bpm"], track_b["bpm"]))
     return reasons
+
+
+def count_weak(tracks):
+    return sum(1 for k in range(len(tracks) - 1) if weak_reasons(tracks[k], tracks[k + 1]))
 
 
 def describe_weak_transitions(tracks):
@@ -588,6 +734,21 @@ def parse_arguments():
     parser.add_argument("--last", metavar="TEXT", help="Pin the track whose path contains TEXT to the end")
     parser.add_argument("--trend", choices=("none", "up", "down"), default=None,
                         help="Prefer rising ('up') or falling ('down') tempo (default: %s)" % TEMPO_TREND)
+    parser.add_argument("--key-weight", type=float, default=KEY_WEIGHT,
+                        help="Weight of the key cost (default: %g). Higher = key matters more" % KEY_WEIGHT)
+    parser.add_argument("--tempo-weight", type=float, default=TEMPO_WEIGHT,
+                        help="Weight of the tempo cost (default: %g). Higher = tempo matters more" % TEMPO_WEIGHT)
+    parser.add_argument("--waves", type=int, default=0, metavar="N",
+                        help="Tempo waves: N fast peaks over the playlist (2 = slow-fast-slow-fast-slow). Default: off")
+    parser.add_argument("--wave-start", choices=("auto", "slow", "fast"), default="auto",
+                        help="Start with a slow or fast section; 'auto' lets the optimizer pick the better one")
+    parser.add_argument("--wave-weight", type=float, default=WAVE_WEIGHT,
+                        help="How strictly the wave is followed (default: %g). Higher = stricter" % WAVE_WEIGHT)
+    parser.add_argument("--no-halftime", action="store_true", help="Do not treat half/double time as a tempo match")
+    parser.add_argument("--halftime-penalty", type=float, default=HALF_DOUBLE_PENALTY,
+                        help="Extra cost of a half/double time transition (default: %g)" % HALF_DOUBLE_PENALTY)
+    parser.add_argument("--fold-low", type=float, default=None, metavar="BPM",
+                        help="Wave: fold all tempi into the octave BPM..2*BPM (default: automatic)")
     parser.add_argument("--restarts", type=int, default=SA_RESTARTS, help="Independent optimization runs")
     parser.add_argument("--iterations", type=int, default=0, help="Steps per run (default: depends on playlist size)")
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducible results")
@@ -597,10 +758,19 @@ def parse_arguments():
 
 
 def main():
-    global TEMPO_TREND
+    global TEMPO_TREND, KEY_WEIGHT, TEMPO_WEIGHT, ALLOW_HALF_DOUBLE, WAVE_WEIGHT, HALF_DOUBLE_PENALTY, WAVE_FOLD_LOW
     args = parse_arguments()
     if args.trend:
         TEMPO_TREND = args.trend
+    KEY_WEIGHT = args.key_weight
+    TEMPO_WEIGHT = args.tempo_weight
+    ALLOW_HALF_DOUBLE = not args.no_halftime
+    WAVE_WEIGHT = args.wave_weight
+    HALF_DOUBLE_PENALTY = args.halftime_penalty
+    WAVE_FOLD_LOW = args.fold_low
+    if args.waves < 0:
+        print("Error: --waves must not be negative.")
+        sys.exit(2)
     output_path = args.output or default_output_path(args.input)
     seed = args.seed if args.seed is not None else int(time.time()) % 1000000
 
@@ -608,7 +778,7 @@ def main():
 
     # 1. Read playlist
     try:
-        entries, extinf, encoding, has_bom = read_playlist(args.input)
+        entries, extinf, meta, encoding, has_bom = read_playlist(args.input)
     except FileNotFoundError:
         print("Error: Input file '%s' not found." % args.input)
         sys.exit(1)
@@ -620,6 +790,10 @@ def main():
     for entry in entries:
         abs_path = entry if os.path.isabs(entry) else os.path.normpath(os.path.join(in_dir, entry))
         bpm, key, problem = read_track_metadata(abs_path)
+        if problem is not None and entry in meta:
+            # Tags are unusable, but the playlist already carries BPM and key as a comment line
+            bpm, key = meta[entry]
+            problem = None
         if problem is None:
             sortable.append({"path": entry, "bpm": bpm, "key": key})
         else:
@@ -649,7 +823,10 @@ def main():
         sys.exit(2)
 
     # 4. Optimize
-    sorted_tracks = optimize(sortable, first_index, last_index, max(1, args.restarts), args.iterations, seed)
+    print("Input order: %d weak transitions (cost %.1f)" %
+          (count_weak(sortable), path_cost(build_cost_matrix(sortable), list(range(len(sortable))))))
+    sorted_tracks = optimize(sortable, first_index, last_index, max(1, args.restarts), args.iterations, seed,
+                              args.waves, args.wave_start)
     describe_weak_transitions(sorted_tracks)
 
     # 5. Write output

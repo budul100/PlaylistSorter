@@ -11,7 +11,15 @@ REM   separate = write them to a second playlist (<name>_unsorted.m3u)
 REM   append   = append them to the end of the sorted playlist
 REM   omit     = leave them out
 SET "UNSORTED_MODE=separate"
-REM Optional extra arguments, e.g.: --first "opener.mp3" --last "closer.mp3" --trend up
+REM Tempo waves over the playlist: 0 = off, 1 = one fast peak, 2 = slow-fast-slow-fast-slow, ...
+SET "WAVES=0"
+REM Optional extra arguments, e.g.:
+REM   --first "opener.mp3" --last "closer.mp3"   pin the opener and the closer
+REM   --tempo-weight 2                           tempo matters twice as much as the key
+REM   --wave-start slow                          start the waves with a slow section (default: auto)
+REM   --wave-weight 6                            follow the waves more strictly
+REM   --iterations 600000                        more stable results
+REM   --trend up                                 prefer rising tempo (not together with waves)
 SET "EXTRA_ARGS="
 REM ---------------------
 
@@ -74,10 +82,11 @@ echo.
 echo Input Playlist: %INPUT_PATH%
 echo Automatically generated Output Playlist: %OUTPUT_PATH%
 echo Unsorted tracks: %UNSORTED_MODE%
+echo Tempo waves: %WAVES%
 echo --------------------------------------------------
 
 REM --- 3. Execute Python Script ---
-%PYTHON_CMD% "%SORT_SCRIPT_PATH%" "%INPUT_PATH%" "%OUTPUT_PATH%" --unsorted %UNSORTED_MODE% %EXTRA_ARGS%
+%PYTHON_CMD% "%SORT_SCRIPT_PATH%" "%INPUT_PATH%" "%OUTPUT_PATH%" --unsorted %UNSORTED_MODE% --waves %WAVES% %EXTRA_ARGS%
 
 REM --- 4. Check Result ---
 if %errorlevel% neq 0 (
